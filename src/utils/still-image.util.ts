@@ -1,11 +1,14 @@
 import { Logger } from 'winston';
 import sharp from 'sharp';
 import path from 'path';
-import fs from 'fs';
 
 import { ffmpegHelper, spawnUnshelled } from './ffmpeg-helper.util';
 import { hdrTonemapFilters, HDRTonemapSource } from './hdr-tonemap.util';
 import { HDRTransfer } from './mediainfo.util';
+import { BoxDetector } from './still-image/box-detector.util';
+import { TextDetector } from './still-image/text-detector.util';
+import { DetectionBox, RgbFrame } from './still-image/detection.interface';
+import { faceScore, greyDiff, isCloseUp, isCrossFade, personScore, relativeExposure, textPenalty } from './still-image/still-score.util';
 
 export const STILL_IMAGE_PROGRESS_COUNT = 10;
 export const STILL_IMAGE_MAIN_HEIGHT = 720;
@@ -13,23 +16,37 @@ export const STILL_IMAGE_PROGRESS_WIDTH = 480;
 
 const EDGE = 0.05;
 const MAIN_RANGE_END = 0.4;
-const SHORTLIST_PER_PART = 3;
 const WEAK_SCORE = 0.3;
-const FACE_SIZE = 640;
-const FACE_MIN_SCORE = 0.75;
-const FACE_NMS_IOU = 0.3;
-const FACE_BONUS = 0.15;
+const STATS_BATCH = 8;
+const DARK_FLOOR = 0.08;
+const DARK_PART_MIN_FRAMES = 20;
+const STEADY_MIN = 0.5;
+const CANDIDATE_MIN_DIFF = 0.04;
+const NEAR_COPY_DIFF = 0.06;
+const FADE_GAP = 2;
+const FACE_MIN_SCORE = 0.4;
+const PERSON_MIN_SCORE = 0.5;
 const AVIF_QUALITY = 58;
 const AVIF_EFFORT = 6;
-
-export interface ScoredFrame {
-  time: number;
-  score: number;
-}
 
 export interface StillImagePicks {
   main: number;
   progress: number[];
+  /** Frames that went through the face and person models. */
+  modelFrames: number;
+  textChecks: number;
+}
+
+export interface StillImageDetectors {
+  face: BoxDetector | null;
+  person: BoxDetector | null;
+  text: TextDetector | null;
+}
+
+export interface StillImageModelFiles {
+  face: string;
+  person: string;
+  text: string;
 }
 
 export interface ExtractStillImageOptions {
@@ -51,94 +68,28 @@ interface FrameStats {
   entropy: number;
   sharpness: number;
   colorful: number;
-  change: number;
   grey: Buffer;
 }
 
-interface Face {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
+interface ScoredFrame extends FrameStats {
+  steady: number;
+  usable: boolean;
+  base: number;
+  exposure: number;
+  fade: boolean;
+}
+
+interface Pick {
+  frame: ScoredFrame;
   score: number;
 }
 
-type OrtModule = typeof import('onnxruntime-web');
-type OrtSession = Awaited<ReturnType<OrtModule['InferenceSession']['create']>>;
-
-export class FaceDetector {
-  private constructor(private readonly ort: OrtModule, private readonly session: OrtSession) { }
-
-  static async create(modelFile: string, logger?: Logger): Promise<FaceDetector | null> {
-    try {
-      const ort = await import('onnxruntime-web');
-      ort.env.wasm.numThreads = 1;
-      const session = await ort.InferenceSession.create(fs.readFileSync(modelFile), { executionProviders: ['wasm'] });
-      return new FaceDetector(ort, session);
-    } catch (e) {
-      // Returns null when the runtime or the model is missing, the pick then runs on the frame score alone
-      logger?.warning(`Face detection is not available: ${e.message}`);
-      return null;
-    }
-  }
-
-  async detect(file: string): Promise<Face[]> {
-    const meta = await sharp(file).metadata();
-    const scale = FACE_SIZE / Math.max(meta.width, meta.height);
-    const width = Math.round(meta.width * scale);
-    const height = Math.round(meta.height * scale);
-    const raw = await sharp(file).resize(width, height).extend({ right: FACE_SIZE - width, bottom: FACE_SIZE - height, background: '#000' })
-      .removeAlpha().raw().toBuffer();
-    // BGR, planar, 0 to 255 for YuNet model
-    const plane = FACE_SIZE * FACE_SIZE;
-    const input = new Float32Array(3 * plane);
-    for (let i = 0; i < plane; i++) {
-      input[i] = raw[i * 3 + 2];
-      input[plane + i] = raw[i * 3 + 1];
-      input[2 * plane + i] = raw[i * 3];
-    }
-    const output = await this.session.run({ input: new this.ort.Tensor('float32', input, [1, 3, FACE_SIZE, FACE_SIZE]) });
-    return decodeFaces(output).map(f => ({ ...f, x: f.x / scale, y: f.y / scale, w: f.w / scale, h: f.h / scale }));
-  }
-}
-
-function decodeFaces(output: Record<string, { data: unknown }>): Face[] {
-  const faces: Face[] = [];
-  for (const stride of [8, 16, 32]) {
-    const cells = FACE_SIZE / stride;
-    const cls = output[`cls_${stride}`].data as Float32Array;
-    const obj = output[`obj_${stride}`].data as Float32Array;
-    const box = output[`bbox_${stride}`].data as Float32Array;
-    for (let row = 0; row < cells; row++) {
-      for (let col = 0; col < cells; col++) {
-        const i = row * cells + col;
-        const score = Math.sqrt(Math.min(1, Math.max(0, cls[i])) * Math.min(1, Math.max(0, obj[i])));
-        if (score < FACE_MIN_SCORE)
-          continue;
-        const w = Math.exp(box[i * 4 + 2]) * stride;
-        const h = Math.exp(box[i * 4 + 3]) * stride;
-        faces.push({ x: (col + box[i * 4]) * stride - w / 2, y: (row + box[i * 4 + 1]) * stride - h / 2, w, h, score });
-      }
-    }
-  }
-  faces.sort((a, b) => b.score - a.score);
-  return faces.filter((f, i) => faces.slice(0, i).every(g => overlap(f, g) < FACE_NMS_IOU));
-}
-
-function overlap(a: Face, b: Face) {
-  const x = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
-  const y = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
-  return (x * y) / (a.w * a.h + b.w * b.h - x * y);
-}
-
-function faceBonus(faces: Face[], width: number, height: number) {
-  // A face of a reasonable size that is not cut by the frame edge
-  const usable = faces.some(f => {
-    const share = (f.w * f.h) / (width * height);
-    const inside = f.x >= 0 && f.y >= 0 && f.x + f.w <= width && f.y + f.h <= height;
-    return inside && share >= 0.03 && share <= 0.3;
-  });
-  return usable ? FACE_BONUS : 0;
+export async function createStillImageDetectors(files: StillImageModelFiles, threads: number, logger?: Logger): Promise<StillImageDetectors> {
+  return {
+    face: await BoxDetector.create(files.face, FACE_MIN_SCORE, threads, logger),
+    person: await BoxDetector.create(files.person, PERSON_MIN_SCORE, threads, logger),
+    text: await TextDetector.create(files.text, threads, logger)
+  };
 }
 
 async function readFrameStats(file: string, time: number): Promise<FrameStats> {
@@ -162,89 +113,171 @@ async function readFrameStats(file: string, time: number): Promise<FrameStats> {
     entropy: stats.entropy,
     sharpness: stats.sharpness,
     colorful: Math.hypot(r.mean - g.mean, g.mean - b.mean, r.mean - b.mean) / 255,
-    change: 0,
     grey
   };
 }
 
-function scoreFrames(frames: FrameStats[]): ScoredFrame[] {
-  for (let i = 1; i < frames.length; i++) {
-    let diff = 0;
-    for (let p = 0; p < frames[i].grey.length; p++)
-      diff += Math.abs(frames[i].grey[p] - frames[i - 1].grey[p]);
-    frames[i].change = diff / frames[i].grey.length / 255;
+async function readRgbFrame(file: string): Promise<RgbFrame> {
+  const { data, info } = await sharp(file).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  return { data, width: info.width, height: info.height };
+}
+
+function percentile(sorted: number[], share: number) {
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * share))];
+}
+
+function darkFloors(frames: FrameStats[], partOf: (frame: FrameStats) => number) {
+  // A part with too few frames above the floor, as in a very dark film, lowers the floor to its own median
+  const floors: number[] = [];
+  for (let part = 0; part < STILL_IMAGE_PROGRESS_COUNT; part++) {
+    const means = frames.filter(f => partOf(f) === part).map(f => f.mean).sort((a, b) => a - b);
+    const bright = means.filter(m => m > DARK_FLOOR).length;
+    floors.push(bright < DARK_PART_MIN_FRAMES && means.length ? Math.min(DARK_FLOOR, percentile(means, 0.5)) : DARK_FLOOR);
   }
+  return floors;
+}
+
+function scoreFrames(frames: FrameStats[], partOf: (frame: FrameStats) => number): ScoredFrame[] {
+  const changes = frames.map((f, i) => i ? greyDiff(f.grey, frames[i - 1].grey) : 0);
+  const floors = darkFloors(frames, partOf);
   const sharpMax = Math.max(...frames.map(f => f.sharpness)) || 1;
-  return frames.map((f, i) => {
-    const steady = Math.max(0, 1 - 6 * Math.max(f.change, frames[i + 1]?.change ?? 0));
+  const scored = frames.map((f, i): ScoredFrame => {
+    const steady = Math.max(0, 1 - 6 * Math.max(changes[i], changes[i + 1] ?? 0));
     const exposure = Math.max(0, 1 - Math.abs(f.mean - 0.45) / 0.4);
     const contrast = Math.min(1, f.stdev / 0.22);
     const detail = Math.min(1, f.entropy / 7.5);
-    const usable = f.mean > 0.08 && f.mean < 0.9 && f.stdev > 0.05;
+    const usable = f.mean > floors[partOf(f)] && f.mean < 0.9 && f.stdev > 0.05;
     const base = 0.35 * (f.sharpness / sharpMax) + 0.2 * exposure + 0.2 * contrast + 0.15 * detail + 0.1 * Math.min(1, f.colorful * 4);
-    return { time: f.time, score: usable ? base * (0.4 + 0.6 * steady) : 0 };
+    const fade = i >= FADE_GAP && i + FADE_GAP < frames.length && isCrossFade(f.grey, frames[i - FADE_GAP].grey, frames[i + FADE_GAP].grey);
+    return { ...f, steady, usable, base: usable ? base * (0.4 + 0.6 * steady) : 0, exposure: 1, fade };
   });
+  // Exposure against the film's own brightness, so a dark film is not judged against a bright one
+  const means = scored.filter(f => f.usable).map(f => f.mean).sort((a, b) => a - b);
+  if (means.length) {
+    const low = percentile(means, 0.1);
+    const full = Math.min(0.45, percentile(means, 0.75));
+    for (const f of scored)
+      f.exposure = relativeExposure(f.mean, low, full);
+  }
+  return scored;
 }
 
-function bestOf(frames: ScoredFrame[]) {
-  return frames.reduce((best, f) => f.score > best.score ? f : best, frames[0]);
+function candidatesOf(part: ScoredFrame[]) {
+  // Steady frames that are not a near copy of the one kept before them
+  const kept: ScoredFrame[] = [];
+  for (const f of part) {
+    if (!f.usable || f.steady < STEADY_MIN)
+      continue;
+    if (kept.length && greyDiff(kept[kept.length - 1].grey, f.grey) < CANDIDATE_MIN_DIFF)
+      continue;
+    kept.push(f);
+  }
+  return kept.length ? kept : part;
 }
 
-export async function pickStillImageTimes(framesDir: string, frameCount: number, duration: number, faceDetector: FaceDetector | null): Promise<StillImagePicks | null> {
+export async function pickStillImageTimes(framesDir: string, frameCount: number, duration: number, detectors: StillImageDetectors): Promise<StillImagePicks | null> {
   // framesDir holds the 1 fps frames named thumb_<n>.png where frame n is at second n - 1
+  const frameFile = (time: number) => path.join(framesDir, `thumb_${time + 1}.png`);
   const from = Math.floor(duration * EDGE);
   const to = Math.min(frameCount - 1, Math.floor(duration * (1 - EDGE)));
   if (to - from + 1 < STILL_IMAGE_PROGRESS_COUNT)
     return null;
-  const frames: FrameStats[] = [];
-  const batch = 8;
-  for (let start = from; start <= to; start += batch) {
-    const times = Array.from({ length: Math.min(batch, to - start + 1) }, (_, i) => start + i);
-    frames.push(...await Promise.all(times.map(t => readFrameStats(path.join(framesDir, `thumb_${t + 1}.png`), t))));
+  const stats: FrameStats[] = [];
+  for (let start = from; start <= to; start += STATS_BATCH) {
+    const times = Array.from({ length: Math.min(STATS_BATCH, to - start + 1) }, (_, i) => start + i);
+    stats.push(...await Promise.all(times.map(t => readFrameStats(frameFile(t), t))));
   }
-  const scored = scoreFrames(frames);
+  const { width, height } = await sharp(frameFile(from)).metadata();
 
   const partLength = (to - from + 1) / STILL_IMAGE_PROGRESS_COUNT;
-  const parts = Array.from({ length: STILL_IMAGE_PROGRESS_COUNT }, (_, i) =>
-    scored.filter(f => f.time >= from + i * partLength && f.time < from + (i + 1) * partLength));
-  const mainEnd = duration * MAIN_RANGE_END;
-  const mainPart = scored.filter(f => f.time <= mainEnd);
+  const partOf = (f: FrameStats) => Math.min(STILL_IMAGE_PROGRESS_COUNT - 1, Math.floor((f.time - from) / partLength));
+  const scored = scoreFrames(stats, partOf);
+  const parts = Array.from({ length: STILL_IMAGE_PROGRESS_COUNT }, (_, i) => scored.filter(f => partOf(f) === i));
+  const mainPart = scored.filter(f => f.time <= duration * MAIN_RANGE_END);
+  if (!mainPart.length)
+    return null;
+  const partCandidates = parts.map(candidatesOf);
+  const mainCandidates = candidatesOf(mainPart);
 
-  const shortlist = (part: ScoredFrame[]) => [...part].sort((a, b) => b.score - a.score).slice(0, SHORTLIST_PER_PART);
-  const faceScores = new Map<number, number>();
-  if (faceDetector) {
-    const candidates = new Set([...parts.flatMap(shortlist), ...shortlist(mainPart)].map(f => f.time));
-    for (const time of candidates) {
-      const file = path.join(framesDir, `thumb_${time + 1}.png`);
-      const meta = await sharp(file).metadata();
-      faceScores.set(time, faceBonus(await faceDetector.detect(file), meta.width, meta.height));
+  // Face and person run once per candidate, on one decode of the frame
+  const faces = new Map<number, DetectionBox[]>();
+  const persons = new Map<number, DetectionBox[]>();
+  if (detectors.face || detectors.person) {
+    const times = new Set([...partCandidates.flat(), ...mainCandidates].map(f => f.time));
+    for (const time of times) {
+      const frame = await readRgbFrame(frameFile(time));
+      faces.set(time, detectors.face ? await detectors.face.detect(frame) : []);
+      persons.set(time, detectors.person ? await detectors.person.detect(frame) : []);
     }
   }
-  const finalScore = (f: ScoredFrame) => f.score + (faceScores.get(f.time) ?? 0);
-  const pickFrom = (part: ScoredFrame[]) => {
-    const candidates = faceDetector ? shortlist(part) : part;
-    return candidates.reduce((best, f) => finalScore(f) > finalScore(best) ? f : best, candidates[0]);
+  const textPenalties = new Map<number, number>();
+  const penaltyOf = async (f: ScoredFrame) => {
+    if (!detectors.text)
+      return 0;
+    if (!textPenalties.has(f.time))
+      textPenalties.set(f.time, textPenalty(await detectors.text.detect(await readRgbFrame(frameFile(f.time))), width, height));
+    return textPenalties.get(f.time);
   };
 
-  const progress: number[] = [];
-  const unused = (part: ScoredFrame[]) => part.filter(f => !progress.includes(f.time));
+  const value = (f: ScoredFrame) => {
+    if (!f.usable)
+      return 0;
+    const subject = Math.max(faceScore(faces.get(f.time) ?? [], width, height), 0.55 * personScore(persons.get(f.time) ?? [], width, height));
+    const fade = f.fade ? 0.6 : 1;
+    return (0.5 * f.base + 0.6 * subject) * (0.5 + 0.5 * f.steady) * (0.6 + 0.4 * f.exposure) * fade;
+  };
+  const closeUp = (f: ScoredFrame) => isCloseUp(faces.get(f.time) ?? [], width, height);
+  const progress: ScoredFrame[] = [];
+  let main: ScoredFrame | null = null;
+  const varied = (f: ScoredFrame) => {
+    let result = value(f);
+    if ([main, ...progress].some(p => p && greyDiff(p.grey, f.grey) < NEAR_COPY_DIFF))
+      result *= 0.5;
+    // Keeps the progress stills from being all close-ups of one face
+    const recent = progress.slice(-2);
+    if (recent.length === 2 && recent.every(closeUp) && closeUp(f))
+      result *= 0.8;
+    return result;
+  };
+  // Text is checked from the best frame down and stops once no later frame can win, since the penalty only lowers a score
+  const pickFrom = async (list: ScoredFrame[]): Promise<Pick> => {
+    const ranked = list.map(frame => ({ frame, score: varied(frame) })).sort((a, b) => b.score - a.score);
+    let best: Pick = { frame: list[0], score: -1 };
+    for (const item of ranked) {
+      if (item.score <= best.score)
+        break;
+      const score = item.score * (1 - 0.9 * await penaltyOf(item.frame));
+      if (score > best.score)
+        best = { frame: item.frame, score };
+    }
+    return best;
+  };
+
+  main = (await pickFrom(mainCandidates)).frame;
+  const unused = (list: ScoredFrame[]) => list.filter(f => !progress.includes(f));
   for (let i = 0; i < parts.length; i++) {
-    const own = unused(parts[i]);
+    let own = unused(partCandidates[i]);
+    if (!own.length)
+      own = unused(parts[i]);
     if (!own.length)
       continue;
-    let pick = pickFrom(own);
+    let pick = await pickFrom(own);
     // A weak tenth takes the best frame of the next one, or the one before for the last
-    const neighbour = unused(parts[i + 1]?.length ? parts[i + 1] : parts[i - 1] ?? []);
-    if (finalScore(pick) < WEAK_SCORE && neighbour.length) {
-      const other = pickFrom(neighbour);
-      pick = finalScore(other) > finalScore(pick) ? other : pick;
+    const neighbour = unused(partCandidates[i + 1] ?? partCandidates[i - 1] ?? []);
+    if (pick.score < WEAK_SCORE && neighbour.length) {
+      const other = await pickFrom(neighbour);
+      pick = other.score > pick.score ? other : pick;
     }
-    progress.push(pick.time);
+    progress.push(pick.frame);
   }
-  progress.sort((a, b) => a - b);
-  if (!mainPart.length || progress.length < STILL_IMAGE_PROGRESS_COUNT)
+  if (progress.length < STILL_IMAGE_PROGRESS_COUNT)
     return null;
-  return { main: pickFrom(mainPart).time, progress };
+  return {
+    main: main.time,
+    progress: progress.map(f => f.time).sort((a, b) => a - b),
+    modelFrames: faces.size,
+    textChecks: textPenalties.size
+  };
 }
 
 export function extractStillImage(options: ExtractStillImageOptions): Promise<Buffer> {

@@ -18,7 +18,7 @@ import { settingModel } from '../../models/setting.model';
 import { mediaModel } from '../../models/media.model';
 import { IVideoData, IJobData, IStorage, IEncodingSetting, MediaQueueResult, EncodeAudioOptions, EncodeVideoOptions, VideoSourceInfo, CreateAudioEncodingArgsOptions, CreateVideoEncodingArgsOptions, EncodeAudioByTrackOptions, AdvancedVideoSettings, ResolveVideoFiltersOptions, ValidateSourceQualityOptions, ReadSourceMetadataOptions, SourceMetadata, CreateStillImagesOptions, CreateThumbnailsOptions, StillImagesInput, StillImagesResult, StillImageFrame, StillImageThumb, RunStillOnlyOptions } from './interfaces';
 import { AudioCodec, StatusCode, VideoCodec, RejectCode, TaskQueue, HDRTonemap, HDRFormat } from '../../enums';
-import { ENCODING_QUALITY, AUDIO_PARAMS, AUDIO_SURROUND_PARAMS, VIDEO_H264_PARAMS, VIDEO_H265_PARAMS, VIDEO_VP9_PARAMS, VIDEO_AV1_PARAMS, AUDIO_SPEED_PARAMS, AUDIO_SURROUND_OPUS_PARAMS, NEXT_GEN_ENCODING_QUALITY, SPLIT_SEGMENT_FOLDER, CONCAT_SEGMENT_FILE, CANCELED_JOBS_FILE, VIDEO_INPUT_PARAMS, STILL_IMAGE_FACE_MODEL_FILE, STILL_IMAGE_PROGRESS_FOLDER, STILL_IMAGE_FRAMES_FILE } from '../../config';
+import { ENCODING_QUALITY, AUDIO_PARAMS, AUDIO_SURROUND_PARAMS, VIDEO_H264_PARAMS, VIDEO_H265_PARAMS, VIDEO_VP9_PARAMS, VIDEO_AV1_PARAMS, AUDIO_SPEED_PARAMS, AUDIO_SURROUND_OPUS_PARAMS, NEXT_GEN_ENCODING_QUALITY, SPLIT_SEGMENT_FOLDER, CONCAT_SEGMENT_FILE, CANCELED_JOBS_FILE, VIDEO_INPUT_PARAMS, STILL_IMAGE_FACE_MODEL_FILE, STILL_IMAGE_PERSON_MODEL_FILE, STILL_IMAGE_TEXT_MODEL_FILE, STILL_IMAGE_THREADS, STILL_IMAGE_PROGRESS_FOLDER, STILL_IMAGE_FRAMES_FILE } from '../../config';
 import { FFProbeResult, HlsManifest, RcloneFile } from '../../common/interfaces';
 import { KamplexApiService } from '../../common/modules/kamplex-api';
 import { RedisPubSubService } from '../../common/modules/redis-pubsub';
@@ -29,7 +29,8 @@ import {
   HDRTransfer, hdrTonemapFilters, libplaceboTonemapFilters, ParsedHDRMetadataResult, pixelFormatForBitDepth,
   hdrDynamicMetadataHelper, ExtractedHDRDynamicMetadata, resolveHdr10PlusParamPath, planSegments,
   buildDownmixPlan, buildDownmixFilter, computeDownmixGain, audioLoudnessHelper, LoudnessMeasurement,
-  LIBPLACEBO_HW_DEVICE_ARGS, parseSvtInfo, formatSvtInfoSummary, spawnUnshelled, FaceDetector, pickStillImageTimes, extractStillImage, createThumbhash,
+  LIBPLACEBO_HW_DEVICE_ARGS, parseSvtInfo, formatSvtInfoSummary, spawnUnshelled, createStillImageDetectors,
+  pickStillImageTimes, extractStillImage, createThumbhash,
   STILL_IMAGE_MAIN_HEIGHT, STILL_IMAGE_PROGRESS_WIDTH
 } from '../../utils';
 import { Progress } from '../../common/entities';
@@ -50,6 +51,7 @@ export class VideoService implements OnModuleInit {
   private VideoInputParams: string[];
   private UseLibplacebo: boolean;
   private UseURLInput: boolean;
+  private StillUseURLInput: boolean;
   private SplitEncoding: boolean;
   private cancelEmitter = new EventEmitter();
   private CanceledJobIds = new Map<string, number>();
@@ -87,6 +89,11 @@ export class VideoService implements OnModuleInit {
       : VIDEO_INPUT_PARAMS;
     this.UseLibplacebo = this.configService.get<string>('VIDEO_HDR_TONEMAP') === HDRTonemap.LIBPLACEBO;
     this.UseURLInput = this.configService.get<string>('USE_URL_INPUT') === 'true';
+    const stillUseURLInput = this.configService.get<string>('STILL_IMAGE_USE_URL_INPUT');
+    if (stillUseURLInput === 'true' || stillUseURLInput === 'false')
+      this.StillUseURLInput = stillUseURLInput === 'true';
+    else
+      this.StillUseURLInput = this.UseURLInput;
     this.SplitEncoding = this.configService.get<string>('SPLIT_ENCODING') === 'true';
     const transcodeDir = this.configService.get<string>('TRANSCODE_DIR');
     this.canceledJobsFilePath = `${transcodeDir}/${CANCELED_JOBS_FILE}`;
@@ -185,7 +192,8 @@ export class VideoService implements OnModuleInit {
     const inputFile = `${transcodeDir}/${trimmedFileName}`;
     const parsedInput = path.parse(inputFile);
 
-    let linkedInputUrl = this.UseURLInput ? await this.getLinkedSourceUrl(job, input) : null;
+    const useURLInput = stillOnly ? this.StillUseURLInput : this.UseURLInput;
+    let linkedInputUrl = useURLInput ? await this.getLinkedSourceUrl(job, input) : null;
 
     // Retry if the transcoder was interrupted before
     const retryFromInterruption = await fileHelper.fileExists(transcodeDir);
@@ -2029,13 +2037,19 @@ export class VideoService implements OnModuleInit {
   private async createStillImages(options: CreateStillImagesOptions): Promise<StillImagesResult | null> {
     try {
       this.logger.info('Generating still images');
-      const faceModelFile = this.configService.get<string>('STILL_IMAGE_FACE_MODEL_FILE') || STILL_IMAGE_FACE_MODEL_FILE;
-      const faceDetector = await FaceDetector.create(faceModelFile, this.logger);
-      const picks = await pickStillImageTimes(options.framesPath, options.frameCount, options.duration, faceDetector);
+      const detectors = await createStillImageDetectors({
+        face: this.configService.get<string>('STILL_IMAGE_FACE_MODEL_FILE') || STILL_IMAGE_FACE_MODEL_FILE,
+        person: this.configService.get<string>('STILL_IMAGE_PERSON_MODEL_FILE') || STILL_IMAGE_PERSON_MODEL_FILE,
+        text: this.configService.get<string>('STILL_IMAGE_TEXT_MODEL_FILE') || STILL_IMAGE_TEXT_MODEL_FILE
+      }, Number(this.configService.get<string>('STILL_IMAGE_THREADS')) || STILL_IMAGE_THREADS, this.logger);
+      const started = Date.now();
+      const picks = await pickStillImageTimes(options.framesPath, options.frameCount, options.duration, detectors);
       if (!picks) {
         this.logger.info('The video is too short for stills');
         return null;
       }
+      const active = Object.entries(detectors).filter(([, detector]) => detector).map(([name]) => name);
+      this.logger.info(`Still checks: ${active.join(', ') || 'none'}. ${picks.modelFrames} frames, ${picks.textChecks} text checks, ${((Date.now() - started) / 1000).toFixed(1)}s`);
       const extract = (time: number, width?: number) => extractStillImage({
         source: options.source, time, width, height: STILL_IMAGE_MAIN_HEIGHT, isHDR: options.isHDR, hdrSource: options.hdrSource, ffmpegDir: options.ffmpegDir, useURLInput: options.useURLInput
       });
