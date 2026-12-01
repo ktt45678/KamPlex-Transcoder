@@ -72,7 +72,7 @@ export class VideoSourceHelper {
       ffmpeg.stdout.on('data', async (data: string) => {
         const progress = ffmpegHelper.parseProgress(data);
         const percent = ffmpegHelper.progressPercent(progress.outTimeMs, options.duration * 1000000);
-        stdout.write(`${ffmpegHelper.getProgressMessage(progress, percent)}\r`);
+        stdout.write(`${ffmpegHelper.getProgressMessage(progress, percent)}\x1b[K\r`);
       });
 
       ffmpeg.stderr.setEncoding('utf8');
@@ -176,7 +176,7 @@ export class VideoSourceHelper {
       ffmpeg.stdout.on('data', async (data: string) => {
         const progress = ffmpegHelper.parseProgress(data);
         const percent = ffmpegHelper.progressPercent(progress.outTimeMs, options.duration * 1000000);
-        stdout.write(`${ffmpegHelper.getProgressMessage(progress, percent)}\r`);
+        stdout.write(`${ffmpegHelper.getProgressMessage(progress, percent)}\x1b[K\r`);
       });
 
       ffmpeg.stderr.setEncoding('utf8');

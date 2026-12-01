@@ -6,6 +6,7 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { Job, Queue, UnrecoverableError } from 'bullmq';
 import mongoose from 'mongoose';
 import { stdout } from 'process';
+import { createInterface } from 'readline';
 import path from 'path';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { Logger } from 'winston';
@@ -30,7 +31,7 @@ import {
   hdrDynamicMetadataHelper, ExtractedHDRDynamicMetadata, resolveHdr10PlusParamPath, planSegments,
   buildDownmixPlan, buildDownmixFilter, computeDownmixGain, audioLoudnessHelper, LoudnessMeasurement,
   LIBPLACEBO_HW_DEVICE_ARGS, parseSvtInfo, formatSvtInfoSummary, spawnUnshelled, createStillImageDetectors,
-  pickStillImageTimes, extractStillImage, createThumbhash,
+  releaseStillImageDetectors, pickStillImageTimes, extractStillImage, createThumbhash,
   STILL_IMAGE_MAIN_HEIGHT, STILL_IMAGE_PROGRESS_WIDTH
 } from '../../utils';
 import { Progress } from '../../common/entities';
@@ -1550,7 +1551,7 @@ export class VideoService implements OnModuleInit {
           isProgressTimeout = false;
         lastProgress = { ...progress };
         const percent = ffmpegHelper.progressPercent(progress.outTimeMs, videoDuration * 1000000);
-        stdout.write(`${ffmpegHelper.getProgressMessage(progress, percent)}\r`);
+        stdout.write(`${ffmpegHelper.getProgressMessage(progress, percent)}\x1b[K\r`);
       });
 
       let stderrLineBuf: string[] = [];
@@ -1662,10 +1663,12 @@ export class VideoService implements OnModuleInit {
       const rclone = spawnUnshelled(this.configService.get<string>('RCLONE_DIR'), 'rclone', args);
 
       rclone.stderr.setEncoding('utf8');
-      rclone.stderr.on('data', (data) => {
-        const progress = rcloneHelper.parseRcloneUploadProgress(data);
-        if (progress)
-          stdout.write(`${progress.msg}\r`);
+      createInterface({ input: rclone.stderr }).on('line', (line) => {
+        const progress = rcloneHelper.parseRcloneUploadProgress(line);
+        if (progress) {
+          const end = progress.level === 'error' ? '\n' : '\r';
+          stdout.write(`${progress.msg}\x1b[K${end}`);
+        }
       });
 
       const cancelledJobChecker = this.createCancelJobChecker(jobId, () => {
@@ -2043,7 +2046,8 @@ export class VideoService implements OnModuleInit {
         text: this.configService.get<string>('STILL_IMAGE_TEXT_MODEL_FILE') || STILL_IMAGE_TEXT_MODEL_FILE
       }, Number(this.configService.get<string>('STILL_IMAGE_THREADS')) || STILL_IMAGE_THREADS, this.logger);
       const started = Date.now();
-      const picks = await pickStillImageTimes(options.framesPath, options.frameCount, options.duration, detectors);
+      const picks = await pickStillImageTimes(options.framesPath, options.frameCount, options.duration, detectors)
+        .finally(() => releaseStillImageDetectors(detectors));
       if (!picks) {
         this.logger.info('The video is too short for stills');
         return null;

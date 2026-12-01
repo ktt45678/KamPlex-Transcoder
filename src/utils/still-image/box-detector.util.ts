@@ -52,6 +52,10 @@ export class BoxDetector {
     return BoxDetector.suppress(boxes);
   }
 
+  release() {
+    return this.model.session.release();
+  }
+
   private static suppress(boxes: DetectionBox[]) {
     boxes.sort((a, b) => b.score - a.score);
     const kept: DetectionBox[] = [];

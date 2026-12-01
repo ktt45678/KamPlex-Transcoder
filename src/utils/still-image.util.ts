@@ -92,6 +92,12 @@ export async function createStillImageDetectors(files: StillImageModelFiles, thr
   };
 }
 
+export async function releaseStillImageDetectors(detectors: StillImageDetectors) {
+  await detectors.face?.release();
+  await detectors.person?.release();
+  await detectors.text?.release();
+}
+
 async function readFrameStats(file: string, time: number): Promise<FrameStats> {
   const [stats, small] = await Promise.all([
     sharp(file).stats(),

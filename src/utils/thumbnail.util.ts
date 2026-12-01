@@ -372,7 +372,7 @@ function generateThumbnails(inputFile: string, outputFolder: string, maxWidth: n
       lastProgress = { ...progress };
       generatedFrames = progress.frame || 0;
       const percent = ffmpegHelper.progressPercent(progress.outTimeMs, input.duration * 1000000);
-      stdout.write(`${ffmpegHelper.getProgressMessage(progress, percent)}\r`);
+      stdout.write(`${ffmpegHelper.getProgressMessage(progress, percent)}\x1b[K\r`);
     });
 
     ffmpeg.stderr.setEncoding('utf8');

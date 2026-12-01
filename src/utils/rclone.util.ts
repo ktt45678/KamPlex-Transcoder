@@ -1,5 +1,6 @@
 import { DateTime } from 'luxon';
 import { stdout } from 'process';
+import { createInterface } from 'readline';
 import { spawnUnshelled } from './ffmpeg-helper.util';
 import path from 'path';
 
@@ -93,11 +94,13 @@ export class RcloneHelper {
 
       let errorMessage = '';
       rclone.stderr.setEncoding('utf8');
-      rclone.stderr.on('data', (data) => {
-        const progress = this.parseRcloneUploadProgress(data);
-        if (progress)
-          stdout.write(`${progress.msg}\r`);
-        errorMessage = data;
+      createInterface({ input: rclone.stderr }).on('line', (line) => {
+        const progress = this.parseRcloneUploadProgress(line);
+        if (progress) {
+          const end = progress.level === 'error' ? '\n' : '\r';
+          stdout.write(`${progress.msg}\x1b[K${end}`);
+        }
+        errorMessage = line;
       });
 
       rclone.on('exit', (code) => {
@@ -441,6 +444,10 @@ export class RcloneHelper {
         .replace(/Checking: Transferring: .+/g, '')
         .replace(/Transferring: .+/g, '')
         .replace(/Deleted: .+/g, '');
+    if (logJson.object) {
+      const size = logJson.size !== undefined ? ` - ${logJson.size} B` : '';
+      logJson.msg = `${logJson.msg} - ${logJson.object}${size}`;
+    }
     return logJson;
   }
 }

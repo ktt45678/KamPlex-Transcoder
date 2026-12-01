@@ -43,6 +43,10 @@ export class TextDetector {
     });
   }
 
+  release() {
+    return this.model.session.release();
+  }
+
   // 4-connected regions above the threshold, as boxes in map pixels
   private static regions(map: Float32Array, w: number, h: number) {
     const plane = w * h;

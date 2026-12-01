@@ -1,6 +1,8 @@
 export interface RcloneProgress {
   level: string;
   msg: string;
+  object?: string;
+  size?: number;
   source: string;
   stats: Stats;
   time: string;
